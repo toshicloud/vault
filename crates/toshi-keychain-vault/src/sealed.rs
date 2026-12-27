@@ -5,7 +5,14 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use zeroize::Zeroizing;
 
 use crate::node_key_file::NODE_KEY_SEED_LEN;
-use crate::seal_key::SealError;
+
+/// Why nothing was sealed.
+pub(crate) enum Error {
+    /// The operating system's random source failed.
+    Random,
+    /// The cipher refused the plaintext.
+    Cipher,
+}
 
 /// The first byte of everything sealed: the format above.
 const VERSION: u8 = 1;
@@ -18,12 +25,12 @@ pub(crate) fn seal(
     secret: &[u8; NODE_KEY_SEED_LEN],
     aad: &[u8],
     plain: &[u8],
-) -> Result<Vec<u8>, SealError> {
+) -> Result<Vec<u8>, Error> {
     let mut nonce = [0u8; NONCE_LEN];
-    getrandom::fill(&mut nonce).map_err(|_| SealError::Random)?;
+    getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
     let body = XChaCha20Poly1305::new(secret.into())
         .encrypt((&nonce).into(), Payload { msg: plain, aad })
-        .map_err(|_| SealError::Cipher)?;
+        .map_err(|_| Error::Cipher)?;
     let mut out = Vec::with_capacity(1 + NONCE_LEN + body.len());
     out.push(VERSION);
     out.extend_from_slice(&nonce);

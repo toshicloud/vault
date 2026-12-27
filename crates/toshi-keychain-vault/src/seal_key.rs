@@ -13,7 +13,8 @@
 //!
 //! A sealed key is a version byte, a fresh random 24-byte nonce and the key under XChaCha20-Poly1305. The associated
 //! data names the interface the key was sealed for, so a key sealed for `store@1` opens only for `store@1`, and an
-//! altered one, one made under another home's secret or one of another version opens nothing.
+//! altered one, one made under another home's secret or one of another version opens nothing. It is the domain, one
+//! NUL and the interface. Neither side holds a NUL of its own or is empty, so no other pair gives the same bytes.
 //!
 //! The file names, the keychain service and the associated data's domain are a [`SealConfig`]'s; those above are the
 //! defaults.
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use crate::config::SealConfig;
+use crate::config::{DomainError, SealConfig, terminated};
 use crate::keychain::{Item, Keychain, KeychainError};
 use crate::node_key_file::{
     self, KeyFileError, NODE_KEY_SEED_LEN, Seed, load_or_create, publish_once,
@@ -226,7 +227,8 @@ fn recorded(home: &Path, config: &SealConfig) -> Result<Option<Kept>, KeyFileErr
 /// A home's seal, read from or made in it.
 pub struct SealKey {
     secret: Seed,
-    domain: &'static [u8],
+    /// Ends in the only NUL in it ([`terminated`]).
+    domain: Vec<u8>,
 }
 
 impl fmt::Debug for SealKey {
@@ -242,6 +244,8 @@ pub enum SealError {
     Random,
     /// The cipher refused the key.
     Cipher,
+    /// The interface is empty or holds a NUL.
+    Interface,
 }
 
 impl fmt::Display for SealError {
@@ -249,11 +253,21 @@ impl fmt::Display for SealError {
         match self {
             SealError::Random => write!(f, "the operating system's random source failed"),
             SealError::Cipher => write!(f, "the cipher refused the key"),
+            SealError::Interface => write!(f, "the interface is empty or holds a NUL"),
         }
     }
 }
 
 impl std::error::Error for SealError {}
+
+impl From<sealed::Error> for SealError {
+    fn from(error: sealed::Error) -> Self {
+        match error {
+            sealed::Error::Random => SealError::Random,
+            sealed::Error::Cipher => SealError::Cipher,
+        }
+    }
+}
 
 impl SealKey {
     /// The seal of `home`: where its record (`seal.ref`) says it's kept, or the one `seal.key` holds in a home from
@@ -268,38 +282,46 @@ impl SealKey {
         keychain: Option<&dyn Keychain>,
         config: &SealConfig,
     ) -> Result<SealKey, KeyFileError> {
-        load_or_create_seal(home, keychain, config).map(|secret| SealKey {
-            secret,
-            domain: config.domain,
-        })
+        let domain = terminated(config.domain).map_err(KeyFileError::Domain)?;
+        let secret = load_or_create_seal(home, keychain, config)?;
+        Ok(SealKey { secret, domain })
     }
 
     /// A seal over `secret`, for a caller that keeps it elsewhere. `domain` is a [`SealConfig::domain`].
-    pub fn from_secret(secret: &[u8; NODE_KEY_SEED_LEN], domain: &'static [u8]) -> SealKey {
-        SealKey {
+    ///
+    /// # Errors
+    ///
+    /// The domain is empty or holds a NUL before its last byte ([`DomainError`]).
+    pub fn from_secret(
+        secret: &[u8; NODE_KEY_SEED_LEN],
+        domain: &[u8],
+    ) -> Result<SealKey, DomainError> {
+        Ok(SealKey {
             secret: Zeroizing::new(*secret),
-            domain,
-        }
+            domain: terminated(domain)?,
+        })
     }
 
     /// `key` sealed for `interface`.
     ///
     /// # Errors
     ///
-    /// The random source or the cipher failed ([`SealError`]).
+    /// The interface is empty or holds a NUL, or the random source or the cipher failed ([`SealError`]).
     pub fn seal(&self, interface: &str, key: &[u8]) -> Result<Vec<u8>, SealError> {
-        sealed::seal(&self.secret, &self.associated(interface), key)
+        let aad = self.associated(interface).ok_or(SealError::Interface)?;
+        Ok(sealed::seal(&self.secret, &aad, key)?)
     }
 
     /// The key `sealed` holds, or `None` when it was sealed for another interface, under another seal or in
-    /// another format, or was altered.
+    /// another format, or was altered. No key is sealed for an interface that is empty or holds a NUL.
     pub fn open(&self, interface: &str, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        sealed::open(&self.secret, &self.associated(interface), sealed)
+        sealed::open(&self.secret, &self.associated(interface)?, sealed)
     }
 
-    /// The associated data a key sealed for `interface` carries.
-    fn associated(&self, interface: &str) -> Vec<u8> {
-        [self.domain, interface.as_bytes()].concat()
+    /// The associated data a key sealed for `interface` carries, or `None` when no key may be sealed for it.
+    fn associated(&self, interface: &str) -> Option<Vec<u8>> {
+        let valid = !interface.is_empty() && !interface.contains('\0');
+        valid.then(|| [&self.domain, interface.as_bytes()].concat())
     }
 }
 
@@ -332,7 +354,86 @@ mod tests {
     }
 
     fn from_secret(secret: &[u8; NODE_KEY_SEED_LEN]) -> SealKey {
-        SealKey::from_secret(secret, CONFIG.domain)
+        SealKey::from_secret(secret, CONFIG.domain).expect("a domain")
+    }
+
+    fn in_domain(domain: &[u8]) -> SealKey {
+        SealKey::from_secret(&[7u8; NODE_KEY_SEED_LEN], domain).expect("a domain")
+    }
+
+    // Attack: a domain and an interface that join to the same text as another pair open nothing of each other's.
+    #[test]
+    fn a_domain_and_interface_that_join_alike_open_nothing_of_each_others() {
+        let left = in_domain(b"app:");
+        let right = in_domain(b"app:store:");
+        let sealed = left.seal("store:index", b"data-key").expect("sealed");
+        assert!(right.open("index", &sealed).is_none());
+        let back = right.seal("index", b"data-key").expect("sealed");
+        assert!(left.open("store:index", &back).is_none());
+        // The twin: its own pair opens it, and a domain is the same with its NUL written out.
+        assert!(left.open("store:index", &sealed).is_some());
+        assert!(in_domain(b"app:\0").open("store:index", &sealed).is_some());
+    }
+
+    #[test]
+    fn an_empty_or_nul_holding_domain_or_interface_is_refused() {
+        for (domain, why) in [
+            (&b""[..], DomainError::Empty),
+            (b"\0", DomainError::Empty),
+            (b"\0\0", DomainError::InteriorNul),
+            (b"\0app", DomainError::InteriorNul),
+            (b"app\0seal", DomainError::InteriorNul),
+            (b"app\0\0", DomainError::InteriorNul),
+        ] {
+            let refused = SealKey::from_secret(&[7u8; NODE_KEY_SEED_LEN], domain);
+            assert_eq!(refused.expect_err("refused"), why, "{domain:?}");
+        }
+        let seal = in_domain(b"app");
+        for interface in ["", "\0", "\0store", "store\0index", "store\0"] {
+            assert_eq!(
+                seal.seal(interface, b"data-key"),
+                Err(SealError::Interface),
+                "{interface:?}"
+            );
+            // Bytes that do carry that associated data open for it no more than any others.
+            let aad = [b"app\0", interface.as_bytes()].concat();
+            let sealed = sealed::seal(&seal.secret, &aad, b"data-key")
+                .ok()
+                .expect("sealed");
+            assert!(sealed::open(&seal.secret, &aad, &sealed).is_some());
+            assert!(seal.open(interface, &sealed).is_none(), "{interface:?}");
+        }
+
+        // A home configured with such a domain is refused before a seal is made anywhere.
+        let dir = ScratchDir::new("seal-key-domain");
+        let home = dir.path().join("home");
+        let keychain = crate::MemoryKeychain::new();
+        let config = SealConfig {
+            domain: b"",
+            ..CONFIG
+        };
+        let refused = SealKey::load_or_create(&home, Some(&keychain), &config);
+        assert!(matches!(
+            refused,
+            Err(KeyFileError::Domain(DomainError::Empty))
+        ));
+        assert!(
+            keychain.items().is_empty() && !home.exists(),
+            "nothing is made"
+        );
+    }
+
+    // The associated data of keys already on disk: a domain that ends in its NUL is used byte for byte.
+    #[test]
+    fn a_domain_that_ends_in_a_nul_keeps_its_bytes() {
+        let expected = b"toshi.agent.node_key.seal/v1\0store@1";
+        let with = in_domain(b"toshi.agent.node_key.seal/v1\0");
+        assert_eq!(with.associated("store@1").as_deref(), Some(&expected[..]));
+        let without = in_domain(b"toshi.agent.node_key.seal/v1");
+        assert_eq!(
+            without.associated("store@1").as_deref(),
+            Some(&expected[..])
+        );
     }
 
     #[test]

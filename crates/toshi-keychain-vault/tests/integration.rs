@@ -126,15 +126,18 @@ fn every_configured_name_is_the_one_used() {
 
     // Another seal domain opens nothing the first sealed.
     let sealed = SealKey::from_secret(&seal_bytes(), b"a\0")
+        .expect("a domain")
         .seal("store@1", b"data-key")
         .expect("sealed");
     assert!(
         SealKey::from_secret(&seal_bytes(), b"a\0")
+            .expect("a domain")
             .open("store@1", &sealed)
             .is_some()
     );
     assert!(
         SealKey::from_secret(&seal_bytes(), b"b\0")
+            .expect("a domain")
             .open("store@1", &sealed)
             .is_none()
     );

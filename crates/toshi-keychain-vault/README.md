@@ -92,6 +92,11 @@ releases. An application with names of its own picks them once; one with data
 already on disk passes the names it was written with, byte for byte. Other
 domains open nothing, and another lock holds no one off.
 
+A domain is one or more bytes with no NUL among them. It is written with one NUL
+after it, which may be spelled out (`b"acme.seal/v1\0"`) or left out. An empty
+domain, or one with a NUL elsewhere, is an error before anything is made, and so
+is sealing for an interface that is empty or holds a NUL.
+
 ```rust
 use toshi_keychain_vault::{LockConfig, SealConfig, VaultConfig};
 
@@ -108,9 +113,9 @@ const ACME: VaultConfig = VaultConfig {
 | Bytes | Layout |
 |---|---|
 | Sealed key, record | `0x01`, a random 24-byte nonce, then the XChaCha20-Poly1305 ciphertext and tag |
-| Sealed key's associated data | `SealConfig::domain`, then the interface it was sealed for |
-| Record's associated data | `VaultConfig::record_domain`, then the owner, provider and account, each after its length as a big-endian `u64` |
-| Record's file name | The hex SHA-256 of `VaultConfig::name_domain` and the same three, then `.rec` |
+| Sealed key's associated data | `SealConfig::domain`, one NUL, then the interface it was sealed for |
+| Record's associated data | `VaultConfig::record_domain`, one NUL, then the owner, provider and account, each after its length as a big-endian `u64` |
+| Record's file name | The hex SHA-256 of `VaultConfig::name_domain`, one NUL and the same three, then `.rec` |
 
 ## Platforms
 

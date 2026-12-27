@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeroize::Zeroizing;
 
+use crate::config::DomainError;
 use crate::keychain::{Item, RefError};
 use crate::os;
 use crate::seal_key::SealKeychain;
@@ -62,6 +63,8 @@ pub enum KeyFileError {
     },
     /// The configured keychain service and account prefix name no valid item, so no seal was made.
     Name(RefError),
+    /// The configured seal domain is refused, so no seal was read or made.
+    Domain(DomainError),
     /// The home's record of where its seal is kept names neither a keychain item nor the seal's file. It is left as
     /// it is, and no seal is made in its place.
     Record {
@@ -88,6 +91,7 @@ impl fmt::Display for KeyFileError {
             KeyFileError::Random => write!(f, "the operating system's random source failed"),
             KeyFileError::Keychain { item, why } => write!(f, "the seal in {item}: {why}"),
             KeyFileError::Name(why) => write!(f, "the seal's configured keychain item {why}"),
+            KeyFileError::Domain(why) => write!(f, "the seal's configuration: {why}"),
             KeyFileError::Record { path, key_file } => write!(
                 f,
                 "the seal's record at {} names neither a keychain:<service>/<account> item nor {key_file}; it is left as it is",
@@ -106,6 +110,7 @@ impl std::error::Error for KeyFileError {
                 ..
             } => Some(error),
             KeyFileError::Name(why) => Some(why),
+            KeyFileError::Domain(why) => Some(why),
             KeyFileError::Length { .. }
             | KeyFileError::Random
             | KeyFileError::Keychain { .. }

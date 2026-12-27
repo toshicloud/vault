@@ -13,7 +13,7 @@ mod sealed;
 mod test_support;
 pub mod vault_file;
 
-pub use config::{LockConfig, SealConfig, VaultConfig};
+pub use config::{DomainError, LockConfig, SealConfig, VaultConfig};
 pub use keychain::{
     FileKeychain, Item, Keychain, KeychainError, MemoryKeychain, NoKeychain, OS_KEYCHAIN_TIMEOUT,
     OsKeychain, RefError, RequiredKeychain, TimeoutKeychain,

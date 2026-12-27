@@ -25,11 +25,11 @@ use std::sync::{Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::config::VaultConfig;
+use crate::config::{DomainError, LockConfig, VaultConfig, terminated};
 use crate::keychain::Keychain;
 use crate::lock::PathFileLock;
 use crate::node_key_file::{KeyFileError, Seed};
-use crate::seal_key::{SealError, load_or_create_seal};
+use crate::seal_key::load_or_create_seal;
 use crate::{os, sealed};
 
 /// Why a record's file is refused without being opened.
@@ -78,6 +78,8 @@ impl Entry<'_> {
 pub enum VaultError {
     /// The seal could not be read or made.
     Seal(KeyFileError),
+    /// The configured record or name domain is refused, so nothing was read or made.
+    Domain(DomainError),
     /// A record's file, or the folder around it, could not be read or written.
     Io {
         /// The file or folder the failure is about.
@@ -101,6 +103,7 @@ impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VaultError::Seal(error) => write!(f, "the vault's seal: {error}"),
+            VaultError::Domain(error) => write!(f, "the vault's configuration: {error}"),
             VaultError::Io { path, source } => {
                 write!(f, "the vault at {}: {source}", path.display())
             }
@@ -119,17 +122,18 @@ impl std::error::Error for VaultError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             VaultError::Seal(error) => Some(error),
+            VaultError::Domain(error) => Some(error),
             VaultError::Io { source, .. } => Some(source),
             VaultError::Unopened { .. } | VaultError::Random | VaultError::Cipher => None,
         }
     }
 }
 
-impl From<SealError> for VaultError {
-    fn from(error: SealError) -> Self {
+impl From<sealed::Error> for VaultError {
+    fn from(error: sealed::Error) -> Self {
         match error {
-            SealError::Random => VaultError::Random,
-            SealError::Cipher => VaultError::Cipher,
+            sealed::Error::Random => VaultError::Random,
+            sealed::Error::Cipher => VaultError::Cipher,
         }
     }
 }
@@ -137,7 +141,9 @@ impl From<SealError> for VaultError {
 /// The vault in a home: its seal, read once, and the folder its records are in.
 pub struct VaultFile {
     dir: PathBuf,
-    config: VaultConfig,
+    lock: LockConfig,
+    record_domain: Vec<u8>,
+    name_domain: Vec<u8>,
     secret: Seed,
     writes: Mutex<()>,
 }
@@ -173,16 +179,21 @@ impl VaultFile {
     ///
     /// # Errors
     ///
-    /// The seal can't be read or made ([`VaultError::Seal`]).
+    /// A configured domain is refused ([`VaultError::Domain`]), or the seal can't be read or made
+    /// ([`VaultError::Seal`]).
     pub fn open(
         home: &Path,
         keychain: Option<&dyn Keychain>,
         config: &VaultConfig,
     ) -> Result<VaultFile, VaultError> {
+        let record_domain = terminated(config.record_domain).map_err(VaultError::Domain)?;
+        let name_domain = terminated(config.name_domain).map_err(VaultError::Domain)?;
         let secret = load_or_create_seal(home, keychain, &config.seal).map_err(VaultError::Seal)?;
         Ok(VaultFile {
             dir: home.join(config.dir),
-            config: *config,
+            lock: config.lock,
+            record_domain,
+            name_domain,
             secret,
             writes: Mutex::new(()),
         })
@@ -208,12 +219,11 @@ impl VaultFile {
             .writes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let flock = PathFileLock::acquire(&self.config.lock, &self.dir).map_err(|source| {
-            VaultError::Io {
+        let flock =
+            PathFileLock::acquire(&self.lock, &self.dir).map_err(|source| VaultError::Io {
                 path: self.dir.clone(),
                 source,
-            }
-        })?;
+            })?;
         Ok(VaultWriteGuard {
             vault: self,
             _mutex: mutex,
@@ -223,7 +233,7 @@ impl VaultFile {
 
     /// The file `entry`'s record is kept in.
     pub fn path(&self, entry: Entry<'_>) -> PathBuf {
-        self.dir.join(entry.file_name(self.config.name_domain))
+        self.dir.join(entry.file_name(&self.name_domain))
     }
 
     /// The record kept for `entry`, or `None` when none is. A file that doesn't open as `entry`'s record is an
@@ -239,13 +249,9 @@ impl VaultFile {
             Ok(None) => return Ok(None),
             Err(source) => return Err(VaultError::Io { path, source }),
         };
-        sealed::open(
-            &self.secret,
-            &entry.framed(self.config.record_domain),
-            &sealed,
-        )
-        .map(Some)
-        .ok_or(VaultError::Unopened { path })
+        sealed::open(&self.secret, &entry.framed(&self.record_domain), &sealed)
+            .map(Some)
+            .ok_or(VaultError::Unopened { path })
     }
 
     /// Keep `record` for `entry`, in place of the one kept there. A file there that doesn't open as `entry`'s
@@ -336,11 +342,7 @@ impl VaultWriteGuard<'_> {
         let vault = self.vault;
         let record = Zeroizing::new(record);
         self.get(entry)?;
-        let sealed = sealed::seal(
-            &vault.secret,
-            &entry.framed(vault.config.record_domain),
-            &record,
-        )?;
+        let sealed = sealed::seal(&vault.secret, &entry.framed(&vault.record_domain), &record)?;
         let mut folder = DirBuilder::new();
         folder.recursive(true);
         #[cfg(unix)]
@@ -353,11 +355,7 @@ impl VaultWriteGuard<'_> {
             source,
         })?;
         let path = vault.path(entry);
-        let temporary = temporary_file(
-            &vault.dir,
-            &entry.file_name(vault.config.name_domain),
-            &sealed,
-        )?;
+        let temporary = temporary_file(&vault.dir, &entry.file_name(&vault.name_domain), &sealed)?;
         if let Err(source) = fs::rename(&temporary, &path) {
             let _ = fs::remove_file(&temporary);
             return Err(VaultError::Io { path, source });

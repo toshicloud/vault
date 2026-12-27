@@ -455,3 +455,44 @@ fn a_folder_or_link_named_like_a_record_is_no_record() {
     fs::write(folder.join("real.rec"), b"x").expect("a record's file");
     assert!(VaultFile::dir_has_records(&home, &CONFIG));
 }
+
+// Attack: a domain with no terminator could run into the length after it. Each is ended by its only NUL, and one that
+// is empty or holds another is refused before a seal is made.
+#[test]
+fn a_vault_domain_that_is_empty_or_holds_a_nul_is_refused_and_makes_nothing() {
+    let dir = ScratchDir::new("vault-file-domain");
+    let home = dir.path().join("home");
+    for domain in [&b""[..], b"\0", b"acme\0\0", b"acme\0record"] {
+        for config in [
+            VaultConfig {
+                record_domain: domain,
+                ..CONFIG
+            },
+            VaultConfig {
+                name_domain: domain,
+                ..CONFIG
+            },
+        ] {
+            let refused = VaultFile::open(&home, None, &config);
+            assert!(matches!(refused, Err(VaultError::Domain(_))), "{domain:?}");
+            assert!(!home.exists(), "{domain:?}: nothing is made");
+        }
+    }
+
+    // The twin: the same domains with and without their NUL written out are one vault's.
+    let bare = VaultConfig {
+        record_domain: b"acme.record",
+        name_domain: b"acme.name",
+        ..CONFIG
+    };
+    let ended = VaultConfig {
+        record_domain: b"acme.record\0",
+        name_domain: b"acme.name\0",
+        ..CONFIG
+    };
+    let vault = VaultFile::open(&home, None, &bare).expect("a vault");
+    vault.put(A, SECRET.to_vec()).expect("a write");
+    let same = VaultFile::open(&home, None, &ended).expect("the same vault");
+    assert_eq!(read(&same, A).as_deref(), Some(SECRET));
+    assert_eq!(same.path(A), vault.path(A));
+}
